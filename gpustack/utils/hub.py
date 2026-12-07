@@ -2,7 +2,9 @@ import json
 import logging
 import gzip
 import os
+import re
 import tempfile
+from collections import defaultdict
 from typing import Dict, Iterable, List, Optional, Any, Tuple
 from pathlib import Path
 import fnmatch
@@ -438,6 +440,56 @@ def sum_weight_file_sizes(files: Iterable[Tuple[str, int]]) -> int:
     )
 
 
+_WEIGHT_SHARD_SUFFIX = re.compile(r"-\d+-of-\d+$")
+# Weight files that diffusers never loads into a PyTorch pipeline.
+_NON_PYTORCH_WEIGHT_FILES = {"openvino_model.bin"}
+
+
+def _diffusers_weight_variant(name: str) -> Optional[str]:
+    """
+    Return the diffusers variant of a weight file name, or None for the default
+    weights, e.g. "fp16" for "diffusion_pytorch_model.fp16.safetensors" and
+    "model.fp16-00001-of-00002.safetensors".
+    """
+    stem = _WEIGHT_SHARD_SUFFIX.sub("", name.rsplit(".", 1)[0])
+    return stem.split(".", 1)[1] if "." in stem else None
+
+
+def sum_diffusion_component_weight_sizes(files: Iterable[Tuple[str, int]]) -> int:
+    """
+    Sum the sizes of the weight files that diffusers loads for one pipeline
+    component (e.g. unet/ or text_encoder/).
+
+    A component directory often ships the same weights several times: as
+    variants (diffusion_pytorch_model.fp16.safetensors, *.non_ema.*), in
+    several formats (*.safetensors and *.bin) and for other runtimes
+    (openvino_model.bin, files in nested onnx/ or openvino/ directories).
+    A pipeline loads one copy: the default (non-variant) weights from the
+    component directory itself, preferring *.safetensors over *.bin.
+    When a component ships only variant weights, the largest variant counts.
+    Example: https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0
+
+    Args:
+        files: The (file name, size) pairs of one component directory, with
+            names relative to that directory.
+    Returns:
+        int: The size of the component weights
+    """
+    by_variant: Dict[Optional[str], List[Tuple[str, int]]] = defaultdict(list)
+    for name, size in files:
+        if "/" in name or name in _NON_PYTORCH_WEIGHT_FILES:
+            continue
+        if not name.endswith((".safetensors", ".bin", ".pt", ".pth")):
+            continue
+        by_variant[_diffusers_weight_variant(name)].append((name, size))
+
+    if not by_variant:
+        return 0
+    if None in by_variant:
+        return sum_weight_file_sizes(by_variant[None])
+    return max(sum_weight_file_sizes(group) for group in by_variant.values())
+
+
 def get_model_weight_size(model: Model, token: Optional[str] = None) -> int:
     """
     Get the size of the model weights in the root directory only, see
@@ -463,15 +515,14 @@ def get_model_weight_size(model: Model, token: Optional[str] = None) -> int:
 def get_diffusion_model_weight_size(model: Model, token: Optional[str] = None) -> int:
     """
     Get the size of the diffusion model weights.
-    This is the sum of all weight files with extensions .safetensors, .bin, .pt, or .pth located in the root directory
-    and also specified in the model_index.
+    This is the sum of the weights a pipeline loads for each component directory
+    listed in model_index.json, see sum_diffusion_component_weight_sizes.
     Args:
         model: Model to get the weight size for
         token: Optional Hugging Face API token
     Returns:
         int: The size of the model weights
     """
-    weight_file_extensions = (".safetensors", ".bin", ".pt", ".pth")
     if model.source == SourceEnum.HUGGING_FACE:
         repo_id = model.huggingface_repo_id
     elif model.source == SourceEnum.MODEL_SCOPE:
@@ -490,19 +541,18 @@ def get_diffusion_model_weight_size(model: Model, token: Optional[str] = None) -
     if isinstance(pipeline_data, list) and len(pipeline_data) > 0:
         pipeline_data = pipeline_data[0]
 
-    sum_size = 0
+    component_files: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
     repo_file_infos = list_repo(repo_id, model.source, token=token, root_dir_only=False)
     for file_info in repo_file_infos:
         name_split = file_info.get("name", "").split("/", 1)
-        if (
-            len(name_split) <= 1
-            or pipeline_data.get(name_split[0], None) is None
-            or not name_split[1].endswith(weight_file_extensions)
-        ):
+        if len(name_split) <= 1 or pipeline_data.get(name_split[0], None) is None:
             continue
-        sum_size += file_info.get("size", 0)
+        component_files[name_split[0]].append((name_split[1], file_info.get("size", 0)))
 
-    return sum_size
+    return sum(
+        sum_diffusion_component_weight_sizes(files)
+        for files in component_files.values()
+    )
 
 
 def get_pretrained_config(model: Model, **kwargs):
